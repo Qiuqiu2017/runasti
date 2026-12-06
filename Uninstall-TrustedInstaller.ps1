@@ -9,8 +9,8 @@
       * the local account, its profile folder and its ProfileList entry
       * the desktop shortcut and the ProgramData working folder
 
-    Finishes with a residue scan so you can see that nothing is left behind.
-    Must run elevated.
+    Finishes with a residue scan. Logs go to %TEMP% so the working folder itself can
+    be deleted. Must run elevated.
 #>
 [CmdletBinding()]
 param(
@@ -34,13 +34,14 @@ $verbKeys   = @(
     'Directory\Background\shell\RunAsTrustedInstaller'
 )
 
-New-Item -ItemType Directory -Path $dir -Force | Out-Null
-try { Start-Transcript -Path (Join-Path $dir 'uninstall-transcript.txt') -Force | Out-Null } catch { }
+$logPath    = Join-Path $env:TEMP 'runasti-uninstall-transcript.txt'
+$resultPath = Join-Path $env:TEMP 'runasti-uninstall-result.json'
+try { Start-Transcript -Path $logPath -Force | Out-Null } catch { }
 
 $result = [ordered]@{ ok = $false; steps = @(); warnings = @(); residue = @(); error = $null }
 
 function Save-Result {
-    try { $result | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $dir 'uninstall-result.json') -Encoding UTF8 } catch { }
+    try { $result | ConvertTo-Json -Depth 5 | Set-Content -Path $resultPath -Encoding UTF8 } catch { }
 }
 
 function Step([string]$text) {
@@ -53,6 +54,15 @@ function Step([string]$text) {
 function Warn([string]$text) {
     Write-Host "    WARN: $text" -ForegroundColor Yellow
     $result['warnings'] = @($result['warnings']) + $text
+}
+
+function Remove-Folder([string]$path, [int]$tries = 20) {
+    for ($i = 0; $i -lt $tries; $i++) {
+        if (-not (Test-Path -LiteralPath $path)) { return $true }
+        try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } catch { }
+        Start-Sleep -Milliseconds 400
+    }
+    return (-not (Test-Path -LiteralPath $path))
 }
 
 $exitCode = 1
@@ -73,7 +83,7 @@ try {
     Get-Process -Name TIHelper -ErrorAction SilentlyContinue | ForEach-Object {
         try { $_.Kill() } catch { }
     }
-    Start-Sleep -Milliseconds 600
+    Start-Sleep -Milliseconds 800
 
     Step 'Unregister the scheduled tasks'
     foreach ($t in @($logTask, $agentTask)) {
@@ -104,16 +114,35 @@ try {
         }
     } catch { Warn "Could not remove the hook: $($_.Exception.Message)" }
 
+    Step 'Close every session of the account'
+    $sessions = @()
+    foreach ($proc in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        try {
+            $o = Invoke-CimMethod -InputObject $proc -MethodName GetOwner -ErrorAction Stop
+            if ($o.User -and ($o.User -ieq $AccountName)) { $sessions += [int]$proc.SessionId }
+        } catch { }
+    }
+    $sessions = @($sessions | Sort-Object -Unique)
+    if ($sessions.Count -eq 0) {
+        Write-Host '    no active session'
+    } else {
+        foreach ($s in $sessions) {
+            Write-Host "    logging off session $s"
+            & logoff.exe $s 2>$null | Out-Null
+        }
+        Start-Sleep -Seconds 3
+    }
+
     Step 'Revoke the granted privileges'
     $user = Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue
     if ($null -ne $user) {
         if (Test-Path -LiteralPath $exe) {
             & $exe --revoke $fullUser
-            for ($i = 0; $i -lt 20; $i++) {
+            for ($i = 0; $i -lt 25; $i++) {
                 Start-Sleep -Milliseconds 300
-                $logPath = Join-Path $dir 'TIHelper.log'
-                if (Test-Path -LiteralPath $logPath) {
-                    if (Select-String -LiteralPath $logPath -Pattern 'revoke: .* status=0' -Quiet) { break }
+                $helperLog = Join-Path $dir 'TIHelper.log'
+                if (Test-Path -LiteralPath $helperLog) {
+                    if (Select-String -LiteralPath $helperLog -Pattern 'revoke: .*status=0' -Quiet) { break }
                 }
             }
             if (Test-Path -LiteralPath (Join-Path $dir 'TIHelper.log')) {
@@ -122,30 +151,18 @@ try {
         } else {
             Warn 'TIHelper.exe missing; LSA rights will be orphaned'
         }
-
-        Step "Delete the local account '$AccountName'"
-        Remove-LocalUser -Name $AccountName
-        Write-Host '    account removed'
     } else {
         Write-Host '    account not present'
     }
 
-    Step 'Close sessions and delete the user profile'
-    try {
-        $lines = (quser 2>$null) -split "`r?`n"
-        foreach ($line in $lines) {
-            if ($line -match "^\s*$([regex]::Escape($AccountName))\s+\S*\s+(\d+)") {
-                $sid = [int]$Matches[1]
-                Write-Host "    logging off session $sid"
-                & logoff.exe $sid 2>$null | Out-Null
-                Start-Sleep -Seconds 2
-            }
-        }
-    } catch { }
+    Step 'Delete the user profile'
     try {
         $escaped = $profileDir -replace '\\', '\\'
         $profile = Get-CimInstance Win32_UserProfile -Filter "LocalPath='$escaped'" -ErrorAction SilentlyContinue
-        if ($profile) { $profile | Remove-CimInstance -ErrorAction SilentlyContinue }
+        if ($profile) {
+            $profile | Remove-CimInstance -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+        }
     } catch { }
     try {
         Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -153,22 +170,19 @@ try {
             if ($v -and ($v -ieq $profileDir)) { Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue }
         }
     } catch { }
-    if (Test-Path -LiteralPath $profileDir) {
-        Remove-Item -LiteralPath $profileDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Remove-Folder $profileDir) { Write-Host '    profile removed' }
+    else { Warn "Profile folder still exists: $profileDir" }
+
+    Step "Delete the local account '$AccountName'"
+    if ($null -ne $user) {
+        Remove-LocalUser -Name $AccountName
+        Write-Host '    account removed'
     }
-    if (Test-Path -LiteralPath $profileDir) { Warn "Profile folder still exists: $profileDir" }
-    else { Write-Host '    profile removed' }
 
     Step 'Remove the desktop shortcut and the program folder'
     if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force }
-    Start-Sleep -Milliseconds 300
-    for ($i = 0; $i -lt 12; $i++) {
-        try {
-            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }
-            break
-        } catch { Start-Sleep -Milliseconds 500 }
-    }
-    if (Test-Path -LiteralPath $dir) { Warn "Could not remove $dir completely" }
+    if (Remove-Folder $dir) { Write-Host '    program folder removed' }
+    else { Warn "Could not remove $dir completely" }
 
     Step 'Residue scan'
     $residue = @()
@@ -177,12 +191,12 @@ try {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { $residue += "task $t" }
     }
     $classes = [Microsoft.Win32.Registry]::ClassesRoot
-    foreach ($k in $verbKeys) { if ($classes.OpenSubKey($k)) { $residue += "registry $k" } }
+    foreach ($k in $verbKeys) { $key = $classes.OpenSubKey($k); if ($key) { $residue += "registry $k"; $key.Close() } }
     if (Test-Path -LiteralPath $ifeo) {
         $dbg = (Get-ItemProperty -Path $ifeo -Name Debugger -ErrorAction SilentlyContinue).Debugger
         if ($dbg) { $residue += "IFEO Debugger=$dbg" }
     }
-    if (Test-Path -LiteralPath $shortcut) { $residue += "shortcut" }
+    if (Test-Path -LiteralPath $shortcut) { $residue += 'shortcut' }
     if (Test-Path -LiteralPath $dir) { $residue += "folder $dir" }
     if (Test-Path -LiteralPath $profileDir) { $residue += "profile $profileDir" }
     $inf = Join-Path $env:TEMP ("rt-" + [guid]::NewGuid().ToString('N') + '.inf')
@@ -192,6 +206,13 @@ try {
             $residue += 'LSA rights still reference the account'
         }
         Remove-Item -LiteralPath $inf -Force -ErrorAction SilentlyContinue
+    } catch { }
+    try {
+        $pl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+        foreach ($k in (Get-ChildItem $pl -ErrorAction SilentlyContinue)) {
+            $v = (Get-ItemProperty -Path $k.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
+            if ($v -and ($v -ieq $profileDir)) { $residue += 'ProfileList entry' }
+        }
     } catch { }
 
     $result['residue'] = $residue
