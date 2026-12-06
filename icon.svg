@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="RunAsTI">
+  <rect width="64" height="64" rx="14" fill="#171a21"/>
+  <path d="M32 9l17 6.5v12.8C49 40.6 41.6 50.6 32 55c-9.6-4.4-17-14.4-17-26.7V15.5L32 9z"
+        fill="rgba(61,220,132,.12)" stroke="#3ddc84" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M23.5 32.5l5.8 5.8L41 26.5" fill="none" stroke="#3ddc84" stroke-width="4"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
